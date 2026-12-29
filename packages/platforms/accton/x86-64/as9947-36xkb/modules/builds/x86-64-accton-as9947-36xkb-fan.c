@@ -40,6 +40,7 @@
 #define IPMI_FAN_READ_SERIAL_CMD 0x11
 #define IPMI_FAN_READ_RPM_CMD 0x20
 #define IPMI_FAN_REG_READ_CMD 0x20
+#define IPMI_FAN_REG_CPLD_CMD 0x33
 #define MAX_FAN_SPEED_RPM 33000
 #define IPMI_FAN_MODEL_SIZE 13
 #define IPMI_FAN_SERIAL_SIZE 10
@@ -90,7 +91,9 @@ struct as9947_36xkb_fan_data {
     struct device   *hwmon_dev;
     struct mutex update_lock;
     char valid; /* != 0 if registers are valid */
+    char valid_string; /* != 0 if model or serial string are valid */
     unsigned long last_updated;    /* In jiffies */
+    unsigned long last_updated_string;    /* In jiffies */
     /* 4 bytes for each fan, the last 2 bytes is fan dir */
     unsigned char ipmi_resp[NUM_OF_FAN * FAN_DATA_COUNT + 2];
     unsigned char ipmi_resp_cpld[2];
@@ -98,6 +101,7 @@ struct as9947_36xkb_fan_data {
     unsigned char ipmi_resp_string[16];
     struct ipmi_data ipmi;
     unsigned char ipmi_tx_data[3];  /* 0: FAN id, 1: 0x02, 2: PWM */
+    int string_index;   /* attr index of the string in ipmi_resp_string */
 };
 
 struct as9947_36xkb_fan_data *data = NULL;
@@ -248,6 +252,26 @@ static struct as9947_36xkb_fan_data *as9947_36xkb_fan_update_device(void)
                                 data->ipmi_tx_data, 1,
                                 data->ipmi_resp_speed,
                                 sizeof(data->ipmi_resp_speed));
+    if (unlikely(status != 0))
+        goto exit;
+
+    if (unlikely(data->ipmi.rx_result != 0)) {
+        status = -EIO;
+        goto exit;
+    }
+
+    data->ipmi_tx_data[0] = IPMI_FAN_REG_CPLD_CMD;
+    status = ipmi_send_message(&data->ipmi, IPMI_FAN_REG_READ_CMD,
+                                data->ipmi_tx_data, 1,
+                                data->ipmi_resp_cpld,
+                                sizeof(data->ipmi_resp_cpld));
+    if (unlikely(status != 0))
+        goto exit;
+
+    if (unlikely(data->ipmi.rx_result != 0)) {
+        status = -EIO;
+        goto exit;
+    }
 
     data->last_updated = jiffies;
     data->valid = 1;
@@ -388,37 +412,16 @@ exit:
     return status;
 }
 
-static struct as9947_36xkb_fan_data *as9947_36xkb_fan_update_cpld_ver(void)
-{
-    int status = 0;
-
-    data->valid = 0;
-    data->ipmi_tx_data[0] = 0x33;
-    status = ipmi_send_message(&data->ipmi, IPMI_FAN_REG_READ_CMD,
-                                data->ipmi_tx_data, 1,
-                                data->ipmi_resp_cpld,
-                                sizeof(data->ipmi_resp_cpld));
-    if (unlikely(status != 0))
-        goto exit;
-
-    if (unlikely(data->ipmi.rx_result != 0)) {
-        status = -EIO;
-        goto exit;
-    }
-
-    data->last_updated = jiffies;
-    data->valid = 1;
-
-exit:
-    return data;
-}
-
 static struct as9947_36xkb_fan_data *as9947_36xkb_fan_update_model_serial(int fan_id, int index)
 {
     int status = 0;
     int string_size = 0 ;
 
-    data->valid = 0;
+    if (time_before(jiffies, data->last_updated_string + HZ * 5) &&
+        data->valid_string && data->string_index == index)
+        return data;
+
+    data->valid_string = 0;
 
     switch (index) {
     case FAN1_MODEL:
@@ -465,8 +468,9 @@ static struct as9947_36xkb_fan_data *as9947_36xkb_fan_update_model_serial(int fa
         goto exit;
     }
 
-    data->last_updated = jiffies;
-    data->valid = 1;
+    data->last_updated_string = jiffies;
+    data->string_index = index;
+    data->valid_string = 1;
 
 
 exit:
@@ -499,7 +503,7 @@ static ssize_t show_string(struct device *dev, struct device_attribute *da,
 
     mutex_lock(&data->update_lock);
     data = as9947_36xkb_fan_update_model_serial(fid, attr->index);
-    if (!data->valid) {
+    if (!data->valid_string) {
         error = -EIO;
         goto exit;
     }
@@ -521,7 +525,7 @@ static ssize_t show_version(struct device *dev, struct device_attribute *da,
 
     mutex_lock(&data->update_lock);
 
-    data = as9947_36xkb_fan_update_cpld_ver();
+    data = as9947_36xkb_fan_update_device();
     if (!data->valid) {
         error = -EIO;
         goto exit;
@@ -577,6 +581,8 @@ static ssize_t show_threshold(struct device *dev, struct device_attribute *da,
             char *buf)
 {
     struct sensor_device_attribute *attr = to_sensor_dev_attr(da);
+    int tid = (attr->index - FAN1_TARGET) / 2;     /* 0..7 = fan1..fan8 */
+    int index = tid * FAN_SPEED_DATA_COUNT;        /* 3 bytes per fan */
     int value = 0;
     int error = 0;
 
@@ -597,8 +603,8 @@ static ssize_t show_threshold(struct device *dev, struct device_attribute *da,
     case FAN6_TARGET:
     case FAN7_TARGET:
     case FAN8_TARGET:
-        value = (int)data->ipmi_resp_speed[FAN_TARGET_SPEED0] |
-                (int)data->ipmi_resp_speed[FAN_TARGET_SPEED1] << 8;
+        value = (int)data->ipmi_resp_speed[index + FAN_TARGET_SPEED0] |
+                (int)data->ipmi_resp_speed[index + FAN_TARGET_SPEED1] << 8;
         break;
     case FAN1_TOLERANCE:
     case FAN2_TOLERANCE:
@@ -608,7 +614,7 @@ static ssize_t show_threshold(struct device *dev, struct device_attribute *da,
     case FAN6_TOLERANCE:
     case FAN7_TOLERANCE:
     case FAN8_TOLERANCE:
-        value = (int)data->ipmi_resp_speed[FAN_SPEED_TOLERANCE];
+        value = (int)data->ipmi_resp_speed[index + FAN_SPEED_TOLERANCE];
         break;
     default:
         error = -EINVAL;
